@@ -18,6 +18,7 @@ baz — NanoClaw control
   baz cleanup [mode] [--dry-run]
                                mode: status (default) | daily | weekly | watchdog
 
+  baz watch [--dry-run]        check that Baz can actually answer (401s / stuck messages) and alert on Telegram
   baz status                   is NanoClaw up? containers, disk, last backup
   baz health                   Gmail / Calendar / Drive MCP health check
   baz logs [-e]                follow logs (-e for the error log)
@@ -49,6 +50,7 @@ case "$cmd" in
     if pid_alive; then echo "NanoClaw: running (pid $(cat "$PIDFILE"))"; else echo "NanoClaw: NOT running"; fi
     echo; docker ps --format 'table {{.Names}}\t{{.Status}}'
     echo; exec "$BIN/nanoclaw-cleanup.sh" status 2>&1 | grep -E 'used:|last v2 backup' ;;
+  watch)   exec "$BIN/baz-watch.sh" "$@" ;;
   health)  exec python3 "$V2/ops/mcp-health.py" "$@" ;;
   logs)
     if [ "${1:-}" = "-e" ]; then exec tail -f "$V2/logs/nanoclaw.error.log"; else exec tail -f "$V2/logs/nanoclaw.log"; fi ;;

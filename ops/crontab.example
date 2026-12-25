@@ -3,3 +3,5 @@
 30 4 * * *  /home/nanoclaw/bin/baz cleanup daily    >> /home/nanoclaw/backups/cleanup.log 2>&1
 45 4 * * 0  /home/nanoclaw/bin/baz cleanup weekly   >> /home/nanoclaw/backups/cleanup.log 2>&1
 15 * * * *  /home/nanoclaw/bin/baz cleanup watchdog >> /home/nanoclaw/backups/cleanup.log 2>&1
+# Is Baz actually able to answer? (401s from Anthropic, messages stuck in processing)
+*/10 * * * * /home/nanoclaw/bin/baz watch >> /home/nanoclaw/backups/watch.log 2>&1
