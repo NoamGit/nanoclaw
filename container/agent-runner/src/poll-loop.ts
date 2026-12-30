@@ -262,6 +262,11 @@ export async function runPollLoop(config: PollLoopConfig): Promise<void> {
         } catch (retryErr) {
           const retryErrMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
           log(`Retry after stale session also failed: ${retryErrMsg}`);
+          // The retry's own init may have stored a session id the provider now calls invalid.
+          if (config.provider.isSessionInvalid(retryErr)) {
+            continuation = undefined;
+            clearContinuation(config.providerName);
+          }
           writeMessageOut({
             id: generateId(),
             kind: 'chat',
