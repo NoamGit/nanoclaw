@@ -6,7 +6,7 @@ set -u
 NC="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 ALERT_ENV="${NANOCLAW_ALERT_ENV:-/home/nanoclaw/.config/nanoclaw/alert.env}"
 STATE="$NC/logs/.mcp-health-state"   # "<last-alert-epoch>" while failing; absent when healthy
-FLAKE_STATE="$NC/logs/.mcp-health-flake"   # consecutive runs failing only with the OneCLI scope-403 flake
+FLAKE_STATE="$NC/logs/.mcp-health-flake"   # per-service consecutive failing runs ("<svc> <n>")
 mkdir -p "$NC/logs"
 
 alert() {
@@ -27,38 +27,43 @@ if [ "$rc" -eq 0 ]; then
   exit 0
 fi
 
-# Known OneCLI quirk (see README): Calendar and Drive are separate connections that both match
-# www.googleapis.com; the gateway sometimes injects the wrong bearer, giving a spurious 403
-# insufficientPermissions while the agents' real calls work. A real scope problem fails EVERY probe;
-# the flake does not. So for that error alone, re-probe the failing services a few times: any pass
-# means flake (no alert). If all attempts fail, alert only on the 2nd consecutive run (~2h at hourly
-# cadence). Any other failure (401, invalid credentials, server exited, OneCLI down) alerts at once.
-RETRIES=4; RETRY_GAP=60; SOFT_RUNS=2
-soft_now=$(printf '%s\n' "$out" | grep -E 'FAIL.*\(insufficientPermissions\)' | awk '{print $2}' | sort -u | tr '\n' ' ')
-hard=$(printf '%s\n' "$out" | grep -E 'FAIL|could not' | grep -vE 'FAIL.*\(insufficientPermissions\)' | head -5)
-if [ -n "$soft_now" ] && [ -z "$hard" ] && [ "$rc" -ne 2 ]; then
-  still=""
-  for svc in $soft_now; do
-    ok=0
+# Almost every failure here is transient: OneCLI token-expiry 401s / "Invalid Credentials", the
+# scope-403 flake (Calendar and Drive both match www.googleapis.com and the gateway sometimes injects
+# the wrong bearer), and gateway blips (socket hang up, timeouts). Real problems (revoked or expired
+# connection, disabled API, OneCLI down) stay broken. So for ANY failure:
+#   1. re-probe each failing service up to RETRIES times, RETRY_GAP apart; any pass = transient, drop it;
+#   2. count consecutive runs a service is still failing after retries (per service);
+#   3. alert only when a service has failed ALERT_RUNS runs in a row (hourly cron => ~3h).
+RETRIES=3; RETRY_GAP=60; ALERT_RUNS=3
+if [ "$rc" -eq 2 ]; then failing="probe"
+else failing=$(printf '%s\n' "$out" | awk '$1=="[mcp-health]" && / FAIL/ {print $2}' | sort -u | tr '\n' ' '); fi
+still=""
+for svc in $failing; do
+  ok=0
+  if [ "$svc" != "probe" ]; then
     for i in $(seq 1 "$RETRIES"); do
       sleep "$RETRY_GAP"
       if python3 "$NC/ops/mcp-health.py" --only "$svc" >/dev/null 2>&1; then ok=$i; break; fi
     done
-    echo "$(date '+%F %T') scope-403 on $svc: retry result: $([ "$ok" -gt 0 ] && echo "passed on attempt $ok" || echo "failed all $RETRIES attempts")"
-    [ "$ok" -eq 0 ] && still="$still $svc"
-  done
-  if [ -z "$still" ]; then rm -f "$FLAKE_STATE"; echo "$(date '+%F %T') scope-403 was a flake — not alerting"; exit 0; fi
-  soft_runs=$(( $(cat "$FLAKE_STATE" 2>/dev/null || echo 0) + 1 ))
-  echo "$soft_runs" > "$FLAKE_STATE"
-  if [ "$soft_runs" -lt "$SOFT_RUNS" ]; then
-    echo "$(date '+%F %T') scope-403 persisted through retries on:$still (run $soft_runs/$SOFT_RUNS) — not alerting yet"
-    exit 0
+    echo "$(date '+%F %T') $svc failed: retry $([ "$ok" -gt 0 ] && echo "passed on attempt $ok (transient)" || echo "failed all $RETRIES attempts")"
   fi
-else
-  rm -f "$FLAKE_STATE"
+  [ "$ok" -eq 0 ] && still="$still $svc"
+done
+prev=$(cat "$FLAKE_STATE" 2>/dev/null || true)   # lines "<svc> <consecutive failing runs>"
+: > "$FLAKE_STATE.new"; persistent=""
+for svc in $still; do
+  n=$(( $(printf '%s\n' "$prev" | awk -v s="$svc" '$1==s{print $2}') + 1 ))
+  echo "$svc $n" >> "$FLAKE_STATE.new"
+  [ "$n" -ge "$ALERT_RUNS" ] && persistent="$persistent $svc"
+done
+mv "$FLAKE_STATE.new" "$FLAKE_STATE"; [ -s "$FLAKE_STATE" ] || rm -f "$FLAKE_STATE"
+if [ -z "$persistent" ]; then
+  echo "$(date '+%F %T') failure not persistent (still failing after retries:${still:- none}; alert at $ALERT_RUNS consecutive runs) — not alerting"
+  exit 0
 fi
+out=$(printf '%s\n' "$out" | grep -E "^\[mcp-health\] +($(echo $persistent | tr ' ' '|')) |cannot run" || printf '%s\n' "$out")
 
-fails=$(printf '%s\n' "$out" | grep -E 'FAIL|could not' | cut -c1-300 | head -5)
+fails=$(printf '%s\n' "$out" | grep -E 'FAIL|could not|cannot run' | cut -c1-300 | head -5)
 last=$(cat "$STATE" 2>/dev/null || echo 0)
 if [ $((now - last)) -ge $((20 * 3600)) ]; then
   echo "$now" > "$STATE"
